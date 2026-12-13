@@ -918,6 +918,7 @@
 (function () {
   const gameCdns = {"main": "https://cdn.jsdelivr.net/gh/isaidgg5/cheesium@latest", "html": "https://cdn.jsdelivr.net/gh/isoscelesstudy/main@latest", "flash": "https://cdn.jsdelivr.net/gh/isoscelesstudy/ruffle@latest", "port": "https://cdn.jsdelivr.net/gh/isoscelesstudy/triangles@latest"};
   const cdnReady = window.CaesiumCdn ? window.CaesiumCdn.ready : Promise.resolve();
+  const proxyGames = ["realbonkio", "realslitherio", "realshellshockers", "realzombsio"];
 
   function cdnUrl(url) {
     return window.CaesiumCdn ? window.CaesiumCdn.url(url) : url;
@@ -987,6 +988,11 @@
   let currentId = null;
   let currentCdn = null;
   let currentName = null;
+  let abortController = null;
+
+  function isProxyGame() {
+    return currentCdn === 'html' && proxyGames.includes(currentId);
+  }
 
   function rewriteCdnUrls(html) {
     return html
@@ -1013,35 +1019,60 @@
       html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: auto !important; }
       body > * { max-width: 100% !important; }
     </style>`;
-    const historyGuard = `<script>
+    const pageGuard = `<script>
     (function() {
       var orig = { rs: history.replaceState, ps: history.pushState };
+      var pageOrigin = ${JSON.stringify(cdnOrigin)};
       history.replaceState = function() {
         try { return orig.rs.apply(history, arguments); } catch(e) {}
       };
       history.pushState = function() {
         try { return orig.ps.apply(history, arguments); } catch(e) {}
       };
+      var canNavigate = false;
+      try {
+        canNavigate = window.parent && window.parent !== window && typeof window.parent.navigateFrame === 'function';
+      } catch (e) {}
+      if (canNavigate && window.navigation && navigation.addEventListener) {
+        navigation.addEventListener('navigate', function(event) {
+          if (!event.cancelable || event.hashChange || event.downloadRequest) return;
+          if (event.destination.sameDocument) return;
+          var url;
+          try { url = new URL(event.destination.url); } catch (e) { return; }
+          if (!/^https?:$/.test(url.protocol) || url.origin !== pageOrigin) return;
+          event.preventDefault();
+          try { window.parent.navigateFrame(url.href); } catch (e) {}
+        });
+      }
     })();
   <\/script>`;
-    let modified = rewriteAbsolutePaths(rewriteCdnUrls(html), cdnOrigin);
+    // Single-file proxy exports already assign distinct primary and backup CDN hosts.
+    const modified = rewriteAbsolutePaths(isProxyGame() ? html : rewriteCdnUrls(html), cdnOrigin);
     const hasBaseHref = /<base\b[^>]*\bhref[\s=]/i.test(modified);
-    if (hasBaseHref) {
-      return `${historyGuard}${forcedStyles}${modified}`;
+    const injection = `${hasBaseHref ? '' : `<base href="${baseHref}">`}${pageGuard}${forcedStyles}`;
+    const headMatch = (isProxyGame() && /<base\b[^>]*>/i.exec(modified)) || /<head\b[^>]*>/i.exec(modified);
+    if (headMatch) {
+      const index = headMatch.index + headMatch[0].length;
+      return modified.slice(0, index) + injection + modified.slice(index);
     }
-    return `<base href="${baseHref}">${historyGuard}${forcedStyles}${modified}`;
+    const htmlMatch = /<html\b[^>]*>/i.exec(modified);
+    if (htmlMatch) {
+      const index = htmlMatch.index + htmlMatch[0].length;
+      return modified.slice(0, index) + injection + modified.slice(index);
+    }
+    return injection + modified;
   }
 
   function writeToFrame(html) {
     const newFrame = frame.cloneNode(false);
+    newFrame.removeAttribute('srcdoc');
     frame.replaceWith(newFrame);
     frame = newFrame;
 
-    const doc = frame.contentDocument || frame.contentWindow.document;
-    doc.open();
-    doc.write(html);
-    doc.close();
-    interceptFrameNavigation(doc);
+    newFrame.addEventListener('load', () => {
+      interceptFrameNavigation(newFrame.contentDocument);
+    }, { once: true });
+    newFrame.srcdoc = html;
   }
 
   function interceptFrameNavigation(doc) {
@@ -1081,12 +1112,16 @@
     url.searchParams.set('time', Date.now());
 
     loadPage(url.href).catch(err => {
+      if (err.name === 'AbortError') return;
       console.error('Loading error:', err);
       currentHtml = null;
       downloadBtn.disabled = true;
       writeToFrame(message('Game Load Failed', `${url.href} &mdash; ${err.message}`));
     });
   }
+
+  // The injected page guard calls this through window.parent.
+  window.navigateFrame = navigateFrame;
 
   function message(title, detail) {
     return `<html><body style="margin:0;padding:20px;font-family:sans-serif;color:#fff;background:#111;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;text-align:center;">
@@ -1110,24 +1145,54 @@
     if (isFullscreen()) exitFullscreen();
     player.removeAttribute('data-open');
     if (!document.querySelector('.modal-backdrop[data-open]')) document.body.removeAttribute('data-locked');
+    if (abortController) abortController.abort();
+    abortController = null;
     currentHtml = null;
     currentPageUrl = null;
     currentId = null;
+    currentCdn = null;
+    currentName = null;
     downloadBtn.disabled = true;
     writeToFrame('<html><body style="background:#11111b"></body></html>');
   }
 
+  function stopFrame() {
+    try {
+      if (frame.contentWindow && frame.contentWindow.stop) {
+        frame.contentWindow.stop();
+      }
+    } catch (err) {
+      console.error('Failed to stop frame:', err);
+    }
+  }
+
+  async function requestPage(url, signal) {
+    const primary = 'https://cdn.jsdelivr.net/';
+    if (isProxyGame() && url.startsWith(primary + 'gh/isoscelesstudy/main@')) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
+        if (response.ok) return { url, response };
+      } catch (err) {
+        if (signal.aborted) throw err;
+      }
+      url = url.replace(primary, 'https://fastly.jsdelivr.net/');
+    } else if (window.CaesiumCdn) {
+      return window.CaesiumCdn.load(url, { signal });
+    }
+    return { url, response: await fetch(url, { signal }) };
+  }
+
   function loadPage(pageUrl) {
     pageUrl = cdnUrl(pageUrl);
+    stopFrame();
+    if (abortController) abortController.abort();
+    abortController = new AbortController();
+
     currentPageUrl = pageUrl;
     currentHtml = null;
     downloadBtn.disabled = true;
 
-    const request = window.CaesiumCdn
-      ? window.CaesiumCdn.load(pageUrl)
-      : fetch(pageUrl).then(res => ({ url: pageUrl, response: res }));
-
-    return request
+    return requestPage(pageUrl, abortController.signal)
       .then(result => {
         if (!result.response.ok) throw new Error(`Could not find game at ${result.url}`);
         const resolvedUrl = result.url;
@@ -1152,12 +1217,14 @@
 
     await cdnReady;
 
-    const baseUrl = cdnUrl(gameCdns[cdn] || gameCdns.main);
+    const proxyRelease = "https://cdn.jsdelivr.net/gh/isoscelesstudy/main@e3f7ef13e5ab1f680b8bb7e2255f7a9f7ccbefb2";
+    const baseUrl = cdnUrl(isProxyGame() ? proxyRelease : gameCdns[cdn] || gameCdns.main);
     const pageUrl = `${baseUrl}/${id}/index.html?time=${Date.now()}`;
 
     try {
       await loadPage(pageUrl);
     } catch (err) {
+      if (err.name === 'AbortError') return;
       console.error('Loading error:', err);
       writeToFrame(message('Game Load Failed', `${id} &mdash; ${err.message}`));
     }
@@ -1244,6 +1311,7 @@
   reloadBtn.addEventListener('click', () => {
     if (currentPageUrl) {
       loadPage(currentPageUrl).catch(err => {
+        if (err.name === 'AbortError') return;
         console.error('Loading error:', err);
         currentHtml = null;
         downloadBtn.disabled = true;
@@ -1284,5 +1352,32 @@
 }());
 
 </script>
+    <script>
+        (() => {
+            const modal = document.getElementById('welcome-modal');
+            const closeButton = document.getElementById('welcome-modal-close');
+            const storageKey = 'caesium-welcome-seen';
+
+            if (!modal || !closeButton || localStorage.getItem(storageKey)) return;
+
+            modal.hidden = false;
+            document.body.classList.add('modal-open');
+            localStorage.setItem(storageKey, 'true');
+            closeButton.focus();
+
+            const closeModal = () => {
+                modal.hidden = true;
+                document.body.classList.remove('modal-open');
+            };
+
+            closeButton.addEventListener('click', () => {
+                closeModal();
+            });
+
+            modal.addEventListener('click', (event) => {
+                if (event.target === modal) closeModal();
+            });
+        })();
+    </script>
 </body>
 </html>

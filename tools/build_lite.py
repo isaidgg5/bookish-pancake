@@ -69,7 +69,7 @@ SITE_DMCA_MODAL = re.compile(
     re.I | re.S,
 )
 SITE_DMCA_SCRIPT = re.compile(
-    r"""[ \t]*<script>\s*\(\(\)\s*=>\s*\{[\s\S]*?getElementById\(['"]dmca-open['"]\)[\s\S]*?</script>\s*\n?""",
+    r"""[ \t]*<script\b[^>]*>(?:(?!</script>)[\s\S])*?getElementById\(['"]dmca-open['"]\)(?:(?!</script>)[\s\S])*?</script>\s*\n?""",
     re.I,
 )
 SITE_NAV = re.compile(r"""<nav\b[^>]*>.*?</nav>""", re.I | re.S)
@@ -77,6 +77,8 @@ STYLE_BLOCK = re.compile(r"<style\b[^>]*>(.*?)</style>", re.I | re.S)
 SCRIPT_BLOCK = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.I | re.S)
 HTML_COMMENT = re.compile(r"<!--(?!\[if).*?-->", re.S)
 GAME_CDN = re.compile(r"""["']([\w-]+)["']\s*:\s*["']([^"']+)["']""")
+PROXY_GAMES = re.compile(r"""\bconst\s+proxyGames\s*=\s*(\[[^\]]*\])\s*;""")
+PROXY_RELEASE = re.compile(r"""\bconst\s+proxyRelease\s*=\s*(['"])([^'"]+)\1""")
 
 SOURCES = (
     "index.html",
@@ -187,6 +189,23 @@ def game_cdns(path: Path) -> str:
     return json.dumps(urls)
 
 
+def proxy_config(path: Path) -> tuple[str, str]:
+    """Read the proxy game list and pinned release out of js/iframe.js.
+
+    player.js mirrors iframe.js, so these values have to move with the site
+    rather than staying as stale copies in the template.
+    """
+    text = read(path)
+    games = PROXY_GAMES.search(text)
+    release = PROXY_RELEASE.search(text)
+    if not games or not release:
+        sys.exit(f"{path.name}: could not find the proxy game list or release")
+    ids = re.findall(r"""['"]([\w-]+)['"]""", games.group(1))
+    if not ids:
+        sys.exit(f"{path.name}: the proxy game list is empty")
+    return json.dumps(ids), json.dumps(release.group(2))
+
+
 def page_css(path: Path) -> str:
     """Lift a subpage's inline <style> so its panel keeps its looks in lite."""
     match = STYLE_BLOCK.search(read(path))
@@ -285,8 +304,9 @@ def strip_site_dmca(html: str) -> str:
     The site wires its own DMCA modal through a footer button and a small
     inline script. lite replaces that footer row and injects its own modal,
     so keeping the built-in copy would leave two elements claiming the
-    dmca-modal id. Pre-redesign index.html has no built-in modal; that case
-    is left alone.
+    dmca-modal id. The welcome modal next to it has its own separate script,
+    which must survive. Pre-redesign index.html has no built-in modal; that
+    case is left alone.
     """
     html, n1 = SITE_DMCA_MODAL.subn("", html)
     html, n2 = SITE_DMCA_SCRIPT.subn("", html)
@@ -404,8 +424,12 @@ def build(out_dir: Path, embed: bool, minify: bool, analytics: bool) -> str:
         sys.exit("index.html: no stylesheet link to inline")
     html = LOCAL_STYLESHEET_TAG.sub("", html)
 
-    player = read(TEMPLATES / "player.js").replace(
-        "__GAME_CDNS__", game_cdns(SRC / "js" / "iframe.js")
+    proxy_games, proxy_release = proxy_config(SRC / "js" / "iframe.js")
+    player = (
+        read(TEMPLATES / "player.js")
+        .replace("__GAME_CDNS__", game_cdns(SRC / "js" / "iframe.js"))
+        .replace("__PROXY_GAMES__", proxy_games)
+        .replace("__PROXY_RELEASE__", proxy_release)
     )
     scripts = overlay_markup(
         subpage_markup(SRC / "credits.html", "credits"),
@@ -446,6 +470,8 @@ def verify(html: str, embed: bool) -> None:
         problems.append("the request form is still referenced")
     if "dmca-open" in html:
         problems.append("the site's built-in DMCA modal is still embedded")
+    if 'id="welcome-modal"' in markup and "caesium-welcome-seen" not in html:
+        problems.append("the welcome modal script was dropped with the DMCA script")
     for page in ("credits", "changelog", "settings"):
         if f"{page}.html" in html:
             problems.append(f"the {page} page is still linked")
@@ -468,6 +494,8 @@ def verify(html: str, embed: bool) -> None:
         "filterGames",
         "CaesiumCdn.load",
         "loadingPage",
+        "isProxyGame",
+        "window.navigateFrame",
     ):
         if required not in html:
             problems.append(f"missing {required}")
@@ -475,6 +503,9 @@ def verify(html: str, embed: bool) -> None:
         problems.append("the lite loading page is missing")
     if "Fetching the game" in html:
         problems.append("the old loading message is still present")
+    for placeholder in ("__GAME_CDNS__", "__PROXY_GAMES__", "__PROXY_RELEASE__"):
+        if placeholder in html:
+            problems.append(f"{placeholder} was not replaced")
     # the bundled scripts and the markup they drive come from different files
     for element_id in sorted(set(re.findall(r"""getElementById\(['"]([\w-]+)['"]\)""", html))):
         if f'id="{element_id}"' not in markup:
